@@ -1,0 +1,94 @@
+name: build-s2z-bundle
+
+# Builds a self-consistent KServe "scale-to-zero" bundle from the
+# scale-to-zero-epp010 branch (upstream master with direct KEDA scaling
+# PRs #5839 + #5996, PLUS PR #6026 which bumps the llm-d endpoint-picker
+# preset from v0.9.0 -> v0.10.0). Publishes:
+#   1. llmisvc-controller image  -> ghcr.io/dbirks/llmisvc-controller:s2z-epp010-<shortsha>
+#   2. runtime-configs OCI Helm chart -> ghcr.io/dbirks/charts/kserve-runtime-configs:<semver> (+alias)
+#   3. rendered config-llm-scheduler LLMInferenceServiceConfig YAML as a run artifact
+# Runs on GitHub runners (heavy Go build off the dev box).
+
+on:
+  workflow_dispatch: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+
+      - name: Compute short sha + tags
+        id: vars
+        run: |
+          SHORT=$(git rev-parse --short HEAD)
+          echo "shortsha=$SHORT"                                  >> "$GITHUB_OUTPUT"
+          echo "img_tag=s2z-epp010-$SHORT"                        >> "$GITHUB_OUTPUT"
+          echo "chart_semver=0.20.0-s2z-epp010.$SHORT"            >> "$GITHUB_OUTPUT"
+          echo "chart_alias=s2z-epp010-$SHORT"                    >> "$GITHUB_OUTPUT"
+          echo "built from $(git rev-parse HEAD)"
+
+      - name: Confirm EPP v0.10.0 pin on this branch
+        run: |
+          echo "--- config/llmisvcconfig/config-llm-scheduler.yaml ---"
+          grep -n "endpoint-picker" config/llmisvcconfig/config-llm-scheduler.yaml
+          echo "--- charts/kserve-runtime-configs (files) ---"
+          grep -n "endpoint-picker" charts/kserve-runtime-configs/files/llmisvcconfigs/resources.yaml
+          if grep -rq "endpoint-picker:v0.9" config/ charts/; then
+            echo "ERROR: stale v0.9 endpoint-picker refs still present"; exit 1
+          fi
+          echo "OK: endpoint-picker pinned to v0.10.0"
+
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+
+      - name: Build + push llmisvc-controller
+        run: |
+          docker buildx build --push \
+            -t ghcr.io/dbirks/llmisvc-controller:${{ steps.vars.outputs.img_tag }} \
+            -f llmisvc-controller.Dockerfile .
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: v3.16.4
+
+      - name: Set up oras
+        uses: oras-project/setup-oras@v1
+
+      - name: Package + push runtime-configs chart
+        run: |
+          # Stamp the fork build version into the chart so the OCI tag is self-consistent semver.
+          sed -i 's/^version: .*/version: ${{ steps.vars.outputs.chart_semver }}/' charts/kserve-runtime-configs/Chart.yaml
+          helm package charts/kserve-runtime-configs --version ${{ steps.vars.outputs.chart_semver }}
+          echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u ${{ github.actor }} --password-stdin
+          helm push kserve-runtime-configs-${{ steps.vars.outputs.chart_semver }}.tgz oci://ghcr.io/dbirks/charts
+          # Add the requested human-friendly alias tag pointing at the same manifest.
+          oras tag ghcr.io/dbirks/charts/kserve-runtime-configs:${{ steps.vars.outputs.chart_semver }} ${{ steps.vars.outputs.chart_alias }}
+
+      - name: Render config-llm-scheduler preset (for direct vendoring)
+        run: |
+          mkdir -p rendered
+          # The chart embeds the config files verbatim; render the full llmisvcconfigs set...
+          helm template kserve-runtime-configs charts/kserve-runtime-configs \
+            --set kserve.llmisvcConfigs.enabled=true > rendered/llmisvcconfigs-rendered.yaml
+          # ...and vendor the standalone scheduler config (EPP v0.10.0) on its own.
+          cp config/llmisvcconfig/config-llm-scheduler.yaml rendered/config-llm-scheduler.yaml
+          echo "=== endpoint-picker in rendered scheduler ==="
+          grep -n "endpoint-picker" rendered/config-llm-scheduler.yaml
+
+      - name: Upload rendered preset artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: config-llm-scheduler-epp010
+          path: rendered/
+
+      - name: Summary
+        run: |
+          echo "controller image: ghcr.io/dbirks/llmisvc-controller:${{ steps.vars.outputs.img_tag }}"
+          echo "chart (semver):   ghcr.io/dbirks/charts/kserve-runtime-configs:${{ steps.vars.outputs.chart_semver }}"
+          echo "chart (alias):    ghcr.io/dbirks/charts/kserve-runtime-configs:${{ steps.vars.outputs.chart_alias }}"
