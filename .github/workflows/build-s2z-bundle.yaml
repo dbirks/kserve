@@ -44,7 +44,9 @@ jobs:
           echo "OK: endpoint-picker pinned to v0.10.0"
 
       - name: Log in to GHCR
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+        # Use a PAT (write:packages) so a brand-new package under ghcr.io/dbirks can be created;
+        # the default GITHUB_TOKEN is denied write_package when creating the package.
+        run: echo "${{ secrets.CR_PAT }}" | docker login ghcr.io -u dbirks --password-stdin
 
       - name: Build + push llmisvc-controller
         run: |
@@ -65,7 +67,7 @@ jobs:
           # Stamp the fork build version into the chart so the OCI tag is self-consistent semver.
           sed -i 's/^version: .*/version: ${{ steps.vars.outputs.chart_semver }}/' charts/kserve-runtime-configs/Chart.yaml
           helm package charts/kserve-runtime-configs --version ${{ steps.vars.outputs.chart_semver }}
-          echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u ${{ github.actor }} --password-stdin
+          echo "${{ secrets.CR_PAT }}" | helm registry login ghcr.io -u dbirks --password-stdin
           helm push kserve-runtime-configs-${{ steps.vars.outputs.chart_semver }}.tgz oci://ghcr.io/dbirks/charts
           # Add the requested human-friendly alias tag pointing at the same manifest.
           oras tag ghcr.io/dbirks/charts/kserve-runtime-configs:${{ steps.vars.outputs.chart_semver }} ${{ steps.vars.outputs.chart_alias }}
